@@ -17,6 +17,8 @@ Environment variables:
   COOLDOWN          seconds between tests per IP when no password is set (default 30)
   MAX_MULT_MB       max MB for the multiplier test (default 100)
   MAX_MULT_WAIT     max seconds to wait for the panel to update usage (default 300)
+  IR_CONFIG         config link (ss/vless/vmess/trojan) of an Iranian server; tests go through it
+  IR_PROXY          socks5://[user:pass@]host:port of a proxy inside Iran (tests go through it)
   XRAY_PATH, HOST, PORT
 """
 import base64
@@ -45,6 +47,13 @@ ACCESS_PASSWORD = os.environ.get("ACCESS_PASSWORD", "")
 COOLDOWN = int(os.environ.get("COOLDOWN", "30"))
 MAX_MB = int(os.environ.get("MAX_MULT_MB", "100"))
 MAX_WAIT = int(os.environ.get("MAX_MULT_WAIT", "300"))
+# Optional SOCKS5 proxy located INSIDE Iran. When set, every test to the target
+# server (TCP ping + Xray tunnel) is sent through it, so servers that only
+# accept Iranian IPs can be measured too.   e.g. socks5://user:pass@1.2.3.4:1080
+IR_PROXY = os.environ.get("IR_PROXY", "").strip()
+# Or: a normal config link (ss:// vless:// vmess:// trojan://) of a server located
+# inside Iran that is reachable from outside. Tests are chained through it.
+IR_CONFIG = os.environ.get("IR_CONFIG", "").strip()
 
 DOWN_URL = "https://speed.cloudflare.com/__down?bytes={}"
 UP_URL = "https://speed.cloudflare.com/__up"
@@ -347,11 +356,30 @@ def refuse_private_all(p):
 # =====================================================================
 #  Tunnels (Xray-core)
 # =====================================================================
+def _ir_outbound():
+    if IR_CONFIG:
+        hp = parse_any(IR_CONFIG)
+        if hp["proto"] == "wireguard":
+            raise CheckError("IR_CONFIG نمی‌تواند WireGuard باشد.")
+        ob = _outbound(hp)
+        ob["tag"] = "ir-hop"
+        return ob
+    u = urlparse(IR_PROXY if "://" in IR_PROXY else "socks5://" + IR_PROXY)
+    srv = {"address": u.hostname, "port": u.port or 1080}
+    if u.username:
+        srv["users"] = [{"user": unquote(u.username), "pass": unquote(u.password or "")}]
+    return {"tag": "ir-hop", "protocol": "socks", "settings": {"servers": [srv]}}
+
+
 def _wrap(outbound, socks_port):
+    outs = [outbound]
+    if (IR_PROXY or IR_CONFIG) and outbound.get("protocol") != "wireguard":   # WireGuard is UDP, can't be chained
+        outbound["proxySettings"] = {"tag": "ir-hop"}
+        outs.append(_ir_outbound())
     return {"log": {"loglevel": "none"},
             "inbounds": [{"listen": "127.0.0.1", "port": socks_port, "protocol": "socks",
                           "settings": {"udp": False}}],
-            "outbounds": [outbound]}
+            "outbounds": outs}
 
 
 def stream_from(p):
@@ -383,7 +411,7 @@ def stream_from(p):
     return s
 
 
-def build_config(p, socks_port):
+def _outbound(p):
     pr = p["proto"]
     if pr == "ss":
         ob = {"protocol": "shadowsocks", "settings": {"servers": [{
@@ -415,7 +443,11 @@ def build_config(p, socks_port):
         ob = {"protocol": pr, "settings": {"vnext": [{
             "address": p["host"], "port": p["port"], "users": [user]}]},
             "streamSettings": stream_from(p)}
-    return _wrap(ob, socks_port)
+    return ob
+
+
+def build_config(p, socks_port):
+    return _wrap(_outbound(p), socks_port)
 
 
 def free_port():
@@ -479,16 +511,90 @@ def open_tunnel(p):
 # =====================================================================
 #  Measurements
 # =====================================================================
+def _hop_addr():
+    """(host, port, user, pass) of the Iranian hop's own server, for the baseline measurement."""
+    if IR_CONFIG:
+        hp = parse_any(IR_CONFIG)
+        return hp["host"], hp["port"], None, None
+    u = urlparse(IR_PROXY if "://" in IR_PROXY else "socks5://" + IR_PROXY)
+    return u.hostname, u.port or 1080, (unquote(u.username) if u.username else None), \
+        (unquote(u.password) if u.password else None)
+
+
+@contextmanager
+def _hop_socks():
+    """Yield (host, port, user, pass) of a local SOCKS5 that exits through the Iranian hop."""
+    if IR_PROXY and not IR_CONFIG:
+        yield _hop_addr()
+        return
+    if not os.path.exists(XRAY_PATH):
+        raise CheckError("فایل Xray-core روی سرور پیدا نشد.")
+    port = free_port()
+    cfg = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump({"log": {"loglevel": "none"},
+               "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                             "settings": {"udp": False}}],
+               "outbounds": [_ir_outbound()]}, cfg)
+    cfg.close()
+    proc = subprocess.Popen([XRAY_PATH, "run", "-c", cfg.name],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(50):
+            if proc.poll() is not None:
+                raise CheckError("Xray کانفیگ ایران (IR_CONFIG) را رد کرد.")
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        yield "127.0.0.1", port, None, None
+    finally:
+        _stop(proc)
+        try:
+            os.unlink(cfg.name)
+        except OSError:
+            pass
+
+
+def _dial(host, port, hop, timeout=5):
+    if not hop:
+        return socket.create_connection((host, port), timeout=timeout)
+    import socks  # PySocks (installed with requests[socks])
+    sk = socks.socksocket()
+    sk.set_proxy(socks.SOCKS5, hop[0], hop[1], True, hop[2], hop[3])
+    sk.settimeout(timeout)
+    try:
+        sk.connect((host, port))
+    except Exception:
+        sk.close()
+        raise
+    return sk
+
+
 def tcp_ping(host, port, n=4):
+    if not (IR_PROXY or IR_CONFIG):
+        return _ping_loop(host, port, n, None, 0.0)
+    h = _hop_addr()
+    try:   # Railway -> Iranian server leg, subtracted from the result
+        t = time.perf_counter()
+        socket.create_connection((h[0], h[1]), timeout=5).close()
+        base = (time.perf_counter() - t) * 1000
+    except OSError:
+        raise CheckError("سرور ایران (IR_CONFIG / IR_PROXY) از بیرون در دسترس نیست.")
+    with _hop_socks() as hop:
+        return _ping_loop(host, port, n, hop, base)
+
+
+def _ping_loop(host, port, n, hop, base):
     times = []
     for _ in range(n):
         t = time.perf_counter()
         try:
-            with socket.create_connection((host, port), timeout=5):
+            with _dial(host, port, hop):
                 times.append((time.perf_counter() - t) * 1000)
-        except OSError:
+        except Exception:
             pass
-    return round(min(times), 1) if times else None
+    return round(max(min(times) - base, 0.1), 1) if times else None
 
 
 def latency_stats(s, n):
