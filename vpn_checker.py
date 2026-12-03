@@ -374,9 +374,9 @@ def _ir_outbound():
 def _wrap(outbound, socks_port):
     outs = [outbound]
     if (IR_PROXY or IR_CONFIG) and outbound.get("protocol") != "wireguard":   # WireGuard is UDP, can't be chained
-        outbound["proxySettings"] = {"tag": "ir-hop"}
+        outbound.setdefault("streamSettings", {}).setdefault("sockopt", {})["dialerProxy"] = "ir-hop"
         outs.append(_ir_outbound())
-    return {"log": {"loglevel": "none"},
+    return {"log": {"loglevel": "error"},
             "inbounds": [{"listen": "127.0.0.1", "port": socks_port, "protocol": "socks",
                           "settings": {"udp": False}}],
             "outbounds": outs}
@@ -480,12 +480,16 @@ def _xray_tunnel(p):
     cfg = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(build_config(p, port), cfg)
     cfg.close()
+    errf = tempfile.TemporaryFile()
     proc = subprocess.Popen([XRAY_PATH, "run", "-c", cfg.name],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdout=errf, stderr=errf)
     try:
         for _ in range(50):  # wait up to 5 s for the local proxy
             if proc.poll() is not None:
-                raise CheckError("Xray این کانفیگ را رد کرد (پارامترهای لینک را بررسی کن).")
+                errf.seek(0)
+                why = errf.read().decode("utf-8", "ignore").strip().splitlines()
+                why = (" | " + why[-1][:160]) if why else ""
+                raise CheckError("Xray این کانفیگ را رد کرد (پارامترهای لینک را بررسی کن)." + why)
             try:
                 socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
                 break
