@@ -935,7 +935,11 @@ def api_check():
         return jsonify(status="Success", **run_check(p, mode, bool(d.get("reach"))))
     except CheckError as e:
         ir = (getattr(e, "extra", None) or {}).get("iran")
-        return fail(str(e), **({"iran": ir} if ir else {}))
+        msg = str(e)
+        if msg.startswith("سرور در دسترس نیست") and (ir or {}).get("verdict") in ("open", "partial"):
+            msg = ("از ایران در دسترس است، ولی از محل سرورِ تست‌کننده (خارج از این شبکه) وصل نشد؛ "
+                   "پینگ و سرعت از اینجا قابل اندازه‌گیری نیست. کانفیگ لزوماً خراب نیست.")
+        return fail(msg, **({"iran": ir} if ir else {}))
     except Exception as e:  # noqa
         return fail(f"خطای غیرمنتظره: {e}", 500)
     finally:
