@@ -562,6 +562,95 @@ def reach_checks(s):
         return dict(ex.map(one, REACH))
 
 
+# ---------------------------------------------------------------------
+#  Reachability from inside Iran (check-host.net Iranian nodes)
+# ---------------------------------------------------------------------
+CH_API = "https://check-host.net"
+CH_HDR = {"Accept": "application/json", "User-Agent": "vpn-checker"}
+IR_CITY = {"Tehran": "تهران", "Isfahan": "اصفهان", "Esfahan": "اصفهان", "Mashhad": "مشهد",
+           "Shiraz": "شیراز", "Tabriz": "تبریز", "Karaj": "کرج", "Qom": "قم", "Ahvaz": "اهواز"}
+_ir_nodes = {"t": 0, "nodes": {}}
+_ir_cache = {}
+_ir_lock = threading.Lock()
+_ir_sem = threading.Semaphore(3)     # be polite to check-host.net
+
+
+def iran_nodes():
+    """Iranian check-host nodes, cached for 1 hour: {node_host: city}."""
+    with _ir_lock:
+        if _ir_nodes["nodes"] and time.time() - _ir_nodes["t"] < 3600:
+            return _ir_nodes["nodes"]
+    r = requests.get(f"{CH_API}/nodes/hosts", headers=CH_HDR, timeout=10)
+    r.raise_for_status()
+    nodes = {}
+    for h, v in (r.json().get("nodes") or {}).items():
+        loc = (v or {}).get("location") or []
+        if loc and str(loc[0]).lower() == "ir":
+            nodes[h] = loc[2] if len(loc) > 2 else ""
+    if not nodes:
+        raise CheckError("check-host.net فعلاً نود ایرانی فعالی ندارد.")
+    with _ir_lock:
+        _ir_nodes.update(t=time.time(), nodes=nodes)
+    return nodes
+
+
+def iran_tcp(host, port, wait=25):
+    """TCP-connect to host:port from every Iranian check-host node."""
+    key = (host.lower(), int(port))
+    with _ir_lock:
+        hit = _ir_cache.get(key)
+        if hit and time.time() - hit[0] < 90:
+            return hit[1]
+    with _ir_sem:
+        try:
+            nodes = iran_nodes()
+            target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            r = requests.get(f"{CH_API}/check-tcp", headers=CH_HDR, timeout=10,
+                             params=[("host", target)] + [("node", n) for n in nodes])
+            r.raise_for_status()
+            j = r.json()
+            rid = j.get("request_id")
+            if not rid:
+                raise CheckError(str(j.get("error") or "check-host درخواست را نپذیرفت."))
+            used = j.get("nodes") or {}
+            data, t_end = {}, time.time() + wait
+            while time.time() < t_end:
+                time.sleep(2)
+                data = requests.get(f"{CH_API}/check-result/{rid}", headers=CH_HDR, timeout=10).json() or {}
+                if data and all(v is not None for v in data.values()):
+                    break
+        except (requests.RequestException, ValueError) as e:
+            return {"error": f"check-host در دسترس نیست: {str(e)[:80]}"}
+        except CheckError as e:
+            return {"error": str(e)}
+    out = []
+    for n in used or nodes:
+        info = used.get(n) or []
+        city = info[2] if len(info) > 2 else nodes.get(n, "")
+        row = {"node": n.split(".")[0], "city": IR_CITY.get(city, city), "ms": None}
+        v = data.get(n)
+        if v is None:
+            row["err"] = "بدون پاسخ"
+        else:
+            v = v[0] if isinstance(v, list) and v else v
+            if isinstance(v, dict) and v.get("time") is not None:
+                row["ms"] = round(float(v["time"]) * 1000)
+            else:
+                row["err"] = str((v or {}).get("error") if isinstance(v, dict) else "خطا")[:60]
+        out.append(row)
+    if not any(data.get(n) is not None for n in used or nodes):
+        return {"error": "هیچ نود ایرانی جواب نداد؛ نتیجه نامشخص است، دوباره تست کن."}
+    ok = sum(1 for x in out if x["ms"] is not None)
+    res = {"ok": ok, "total": len(out), "nodes": out,
+           "link": j.get("permanent_link"),
+           "verdict": "open" if ok == len(out) else "blocked" if ok == 0 else "partial"}
+    with _ir_lock:
+        for k in [k for k, v in _ir_cache.items() if time.time() - v[0] > 600]:
+            _ir_cache.pop(k, None)
+        _ir_cache[key] = (time.time(), res)
+    return res
+
+
 HINTS = {
     "wireguard": "کلیدها، Address یا Endpoint را بررسی کن (WireGuard هندشیک نشد).",
 }
@@ -571,6 +660,30 @@ def run_check(p, mode, reach):
     refuse_private_all(p)
     res = {"name": p["name"], "proto": p["proto"], "mode": mode}
     tcp = p["transport"] == "tcp"
+    ir_job = None
+    ir_out = {}
+    if tcp:
+        def ir_run():
+            try:
+                ir_out["res"] = iran_tcp(p["host"], p["port"])
+            except Exception as e:  # noqa
+                ir_out["res"] = {"error": f"تست از ایران انجام نشد: {str(e)[:80]}"}
+        ir_job = threading.Thread(target=ir_run, daemon=True)
+        ir_job.start()
+    else:
+        res["iran"] = {"error": "تست از ایران فقط برای کانفیگ‌های TCP ممکن است (WireGuard/UDP نه)."}
+    try:
+        return _run_check(p, mode, reach, res, tcp)
+    except CheckError as e:
+        e.extra = res
+        raise
+    finally:
+        if ir_job:
+            ir_job.join(60)
+            res["iran"] = ir_out.get("res") or {"error": "تست از ایران بیش از حد طول کشید؛ دوباره تست کن."}
+
+
+def _run_check(p, mode, reach, res, tcp):
     if tcp:
         res["ping_ms"] = tcp_ping(p["host"], p["port"])
         if res["ping_ms"] is None:
@@ -821,7 +934,8 @@ def api_check():
     try:
         return jsonify(status="Success", **run_check(p, mode, bool(d.get("reach"))))
     except CheckError as e:
-        return fail(str(e))
+        ir = (getattr(e, "extra", None) or {}).get("iran")
+        return fail(str(e), **({"iran": ir} if ir else {}))
     except Exception as e:  # noqa
         return fail(f"خطای غیرمنتظره: {e}", 500)
     finally:
@@ -933,6 +1047,8 @@ label.ck{display:flex;gap:6px;align-items:center;color:var(--mut);cursor:pointer
 .reach{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .rc{font-size:11px;padding:1px 9px;border-radius:99px;border:1px solid var(--bd)}.rc.y{color:var(--ok);border-color:#34d39955}.rc.n{color:var(--bad);border-color:#f8717155}
 .err{color:var(--bad);font-size:13px;margin-top:4px}
+.ir{margin-top:8px;font-size:12px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ir>b{font-size:12px}.ir a{color:var(--mut);font-size:11px;margin-inline-start:auto}
 .acts{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
 dialog{background:#0e1220;color:var(--tx);border:1px solid var(--bd);border-radius:20px;padding:20px;width:min(480px,94vw)}
 dialog::backdrop{background:#000a;backdrop-filter:blur(4px)}
@@ -1084,15 +1200,25 @@ function metrics(r){
   if(r.download_error)h+=`<div class="err">دانلود: ${esc(r.download_error)}</div>`;
   if(r.upload_error)h+=`<div class="err">آپلود: ${esc(r.upload_error)}</div>`;
   const x=r.exit;if(x)h+=`<div class="exit">${flag(x.country)} ${esc(x.country||'')} ${esc(x.city||'')} · ${esc(x.ip||'')} · ${esc(x.org||'')}</div>`;
+  h+=irBox(r.iran);
   if(r.reach)h+='<div class="reach">'+Object.entries(r.reach).map(([n,v])=>`<span class="rc ${v!=null?'y':'n'}">${esc(n)} ${v!=null?v+'ms':'✕'}</span>`).join('')+'</div>';
   return h;
+}
+
+function irBox(ir){
+  if(!ir)return'';
+  if(ir.error)return`<div class="ir"><b>🇮🇷 ایران:</b> <span class="mid">${esc(ir.error)}</span></div>`;
+  const v={open:['good','باز ✓'],partial:['mid','نسبی'],blocked:['badc','فیلتر/بسته ✕']}[ir.verdict]||['',''];
+  return `<div class="ir"><b>🇮🇷 ایران: <span class="${v[0]}">${v[1]} (${ir.ok}/${ir.total})</span></b>`
+   +ir.nodes.map(n=>`<span class="rc ${n.ms!=null?'y':'n'}" title="${esc(n.node+(n.err?' · '+n.err:''))}">${esc(n.city||n.node)} ${n.ms!=null?n.ms+'ms':'✕'}</span>`).join('')
+   +(ir.link?`<a href="${esc(ir.link)}" target="_blank" rel="noopener">گزارش</a>`:'')+'</div>';
 }
 
 /* ---------- render ---------- */
 function card(it){
   const r=it.res,g=grade(r);let body='';
   if(it.st==='run')body=`<div class="bar ind" style="margin-top:6px"><i></i></div><div class="hint">${esc(it.msg||'در حال تست…')}</div>`;
-  else if(it.st==='bad')body=`<div class="err">⚠ ${esc(it.err)}</div>`;
+  else if(it.st==='bad')body=`<div class="err">⚠ ${esc(it.err)}</div>`+irBox(it.ir);
   else if(r)body=metrics(r);
   const det=it.ok?`${esc(it.host)}:${it.port} · ${it.transport.toUpperCase()}${it.net?' · '+esc(it.net):''}${it.security&&it.security!=='none'?' · '+esc(it.security):''}`:'';
   return `<div class="item" id="it${it.id}" style="--c:${PC[it.proto]||'#888'}">
@@ -1124,11 +1250,11 @@ $('#q').oninput=renderAll;$('#sort').onchange=renderAll;
 
 /* ---------- testing ---------- */
 async function testItem(it){
-  it.st='run';it.msg='';it.err='';paint(it);
+  it.st='run';it.msg='';it.err='';it.ir=null;paint(it);
   for(let a=0;a<5&&!S.stop;a++){
     const j=await api('/api/check',{link:it.raw,mode:MODE,reach:$('#reach').checked,password:pw()});
     if(j._http===429&&j.retry_after){for(let s=j.retry_after;s>0&&!S.stop;s--){it.msg=`در صف… ${s} ثانیه`;paint(it);await sleep(1000)}continue}
-    if(j.status==='Success'){it.st='ok';it.res=j}else{it.st='bad';it.err=j.error||'خطا'}
+    if(j.status==='Success'){it.st='ok';it.res=j}else{it.st='bad';it.err=j.error||'خطا';it.ir=j.iran||null}
     paint(it);return;
   }
   it.st=it.st==='run'?(S.stop?'idle':'bad'):it.st;if(it.st==='bad'&&!it.err)it.err='سرور مشغول بود';paint(it);
@@ -1150,8 +1276,8 @@ $('#bcopy').onclick=()=>{
   if(!a.length)return toast('هنوز کانفیگ سالمی تست نشده');copyText(a.map(i=>i.raw).join('\n'));
 };
 $('#bcsv').onclick=()=>{
-  const rows=[['name','proto','host','port','ping_ms','tunnel_ms','jitter_ms','loss_pct','down_mbps','up_mbps','country','ip','grade','error']];
-  S.items.forEach(i=>{const r=i.res||{},x=r.exit||{};rows.push([i.name,i.proto,i.host,i.port,r.ping_ms,r.tunnel_ms,r.jitter_ms,r.loss_pct,r.download_mbps,r.upload_mbps,x.country,x.ip,grade(r),i.err])});
+  const rows=[['name','proto','host','port','ping_ms','tunnel_ms','jitter_ms','loss_pct','down_mbps','up_mbps','country','ip','iran','grade','error']];
+  S.items.forEach(i=>{const r=i.res||{},x=r.exit||{};rows.push([i.name,i.proto,i.host,i.port,r.ping_ms,r.tunnel_ms,r.jitter_ms,r.loss_pct,r.download_mbps,r.upload_mbps,x.country,x.ip,(r.iran||i.ir||{}).total?`${(r.iran||i.ir).ok}/${(r.iran||i.ir).total}`:'',grade(r),i.err])});
   const csv='\ufeff'+rows.map(r=>r.map(v=>'"'+String(v??'').replace(/"/g,'""')+'"').join(',')).join('\n');
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='vpn-results.csv';a.click();
 };
