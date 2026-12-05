@@ -50,10 +50,18 @@ MAX_WAIT = int(os.environ.get("MAX_MULT_WAIT", "300"))
 # Optional SOCKS5 proxy located INSIDE Iran. When set, every test to the target
 # server (TCP ping + Xray tunnel) is sent through it, so servers that only
 # accept Iranian IPs can be measured too.   e.g. socks5://user:pass@1.2.3.4:1080
+def _is_socks_link(v):
+    v = (v or "").strip().lower()
+    return v.startswith(("socks5://", "socks://", "https://t.me/socks", "http://t.me/socks",
+                         "tg://socks", "https://telegram.me/socks"))
+
+
 IR_PROXY = os.environ.get("IR_PROXY", "").strip()
 # Or: a normal config link (ss:// vless:// vmess:// trojan://) of a server located
 # inside Iran that is reachable from outside. Tests are chained through it.
 IR_CONFIG = os.environ.get("IR_CONFIG", "").strip()
+if _is_socks_link(IR_CONFIG) and not IR_PROXY:   # a SOCKS/Telegram link put in IR_CONFIG still works
+    IR_PROXY, IR_CONFIG = IR_CONFIG, ""
 
 DOWN_URL = "https://speed.cloudflare.com/__down?bytes={}"
 UP_URL = "https://speed.cloudflare.com/__up"
@@ -79,6 +87,22 @@ _jobs_lock = threading.Lock()
 
 class CheckError(Exception):
     pass
+
+def _parse_proxy(v):
+    """Accepts socks5://user:pass@host:port, host:port, or a Telegram link
+    (https://t.me/socks?server=..&port=..&user=..&pass=..). Returns (host, port, user, pass)."""
+    v = v.strip()
+    if "t.me/socks" in v or v.lower().startswith(("tg://socks", "https://telegram.me/socks")):
+        q = {k: x[0] for k, x in parse_qs(urlparse(v).query).items()}
+        if not q.get("server"):
+            raise CheckError("لینک پروکسی تلگرام ناقص است (server ندارد).")
+        return q["server"], int(q.get("port") or 1080), q.get("user") or None, q.get("pass") or None
+    u = urlparse(v if "://" in v else "socks5://" + v)
+    return (u.hostname, u.port or 1080,
+            unquote(u.username) if u.username else None,
+            unquote(u.password) if u.password else None)
+
+
 
 
 # =====================================================================
@@ -364,10 +388,10 @@ def _ir_outbound():
         ob = _outbound(hp)
         ob["tag"] = "ir-hop"
         return ob
-    u = urlparse(IR_PROXY if "://" in IR_PROXY else "socks5://" + IR_PROXY)
-    srv = {"address": u.hostname, "port": u.port or 1080}
-    if u.username:
-        srv["users"] = [{"user": unquote(u.username), "pass": unquote(u.password or "")}]
+    h, pt, us, pw = _parse_proxy(IR_PROXY)
+    srv = {"address": h, "port": pt}
+    if us:
+        srv["users"] = [{"user": us, "pass": pw or ""}]
     return {"tag": "ir-hop", "protocol": "socks", "settings": {"servers": [srv]}}
 
 
@@ -520,9 +544,7 @@ def _hop_addr():
     if IR_CONFIG:
         hp = parse_any(IR_CONFIG)
         return hp["host"], hp["port"], None, None
-    u = urlparse(IR_PROXY if "://" in IR_PROXY else "socks5://" + IR_PROXY)
-    return u.hostname, u.port or 1080, (unquote(u.username) if u.username else None), \
-        (unquote(u.password) if u.password else None)
+    return _parse_proxy(IR_PROXY)
 
 
 @contextmanager
